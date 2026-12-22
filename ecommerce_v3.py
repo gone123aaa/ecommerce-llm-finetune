@@ -74,6 +74,8 @@ def base(nf4=False, dtype=None):
             bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=dtype)
     return AutoModelForCausalLM.from_pretrained(
         model_dir(), torch_dtype=dtype, device_map={"": 0 if cuda else "cpu"},
+        # 优先使用 PyTorch 内置 SDPA 注意力（GPU 上更快且省显存）。
+        attn_implementation="sdpa",
         local_files_only=True, **options)
 
 

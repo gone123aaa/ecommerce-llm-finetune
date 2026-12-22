@@ -62,6 +62,10 @@ python test_ecommerce_model_v3.py --model lora
 
 使用 NF4 时需安装 bitsandbytes，将训练和推理脚本中的 lora_v3 换为 lora_nf4_v3，测试追加 --nf4。输出目录为 output_qlora_v3。
 
+### GPU 环境（24GB 显存）
+
+检测到 CUDA GPU 时自动使用 GPU：3B 模型以 BF16 加载（约 6GB），`batch_size=4`、梯度累积 2（有效批次仍为 8），显存 ≥16GB 时关闭梯度检查点，验证 batch 设为 8，注意力使用 SDPA，按序列长度分组采样减少 padding 浪费，并默认尝试开启 torch.compile（需要 torch≥2.1、triton 和 gcc，不满足自动跳过；`--no-compile` 可关闭）。24GB 显存下普通 LoRA（`lora_v3`）即可，无需 NF4。如需调整可用 `--batch-size`、`--grad-accum`、`--grad-checkpointing on|off`。
+
 ### 魔搭 CPU 工作区（32GB 内存 / 8 核 CPU）
 
 没有 GPU 时脚本会自动回退到 CPU 训练：基座以 float32 加载（约 12GB 内存），关闭混合精度和 DataLoader 锁页内存，并使用全部 CPU 线程。首次运行且本地缺少基座时，会通过 `modelscope` 自动下载 `Qwen/Qwen2.5-3B-Instruct` 到 `./model/Qwen/Qwen2.5-3B-Instruct`。CPU 环境只能使用普通 LoRA（`lora_v3`），NF4 需要 CUDA GPU。

@@ -1,16 +1,61 @@
 import argparse
+import importlib.util
 import os
+import shutil
 from pathlib import Path
 # 在导入 torch 之前设置线程数，确保 MKL/OpenMP 按全部 CPU 核心初始化。
 _cpu = os.cpu_count() or 8
 os.environ.setdefault("OMP_NUM_THREADS", str(_cpu))
 os.environ.setdefault("MKL_NUM_THREADS", str(_cpu))
 import torch
-from transformers import Trainer, TrainingArguments, set_seed
+from torch.utils.data import Sampler
+from transformers import Trainer as HfTrainer, TrainingArguments, set_seed
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from ecommerce_v3 import adapter, base, cpu_bf16_supported, tokenizer
 from prepare_ecommerce_v3 import DATA, VALID, read
 from inspect import signature
+
+
+class LengthGroupedSampler(Sampler):
+    """
+    按序列长度分组采样，减少动态 padding 浪费。
+    对长度加少量随机扰动后排序，分成与 batch 等大的组再打乱组顺序，
+    既让同一批内样本长度接近，又保持每个 epoch 的随机性。
+    """
+    def __init__(self, lengths, batch_size, seed=42):
+        self.lengths = list(lengths)
+        self.batch_size = max(1, batch_size)
+        self.seed = seed
+
+    def __len__(self):
+        return len(self.lengths)
+
+    def __iter__(self):
+        g = torch.Generator()
+        g.manual_seed(self.seed)
+        jitter = torch.rand(len(self.lengths), generator=g).tolist()
+        keys = [length + j * 32 for length, j in zip(self.lengths, jitter)]
+        order = sorted(range(len(keys)), key=keys.__getitem__)
+        batches = [order[i:i + self.batch_size]
+                   for i in range(0, len(order), self.batch_size)]
+        for i in torch.randperm(len(batches), generator=g).tolist():
+            yield from batches[i]
+
+
+class Trainer(HfTrainer):
+    """在标准 Trainer 上用长度分组采样替换默认随机采样。"""
+    def __init__(self, *args, lengths=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._lengths = lengths
+
+    def _get_train_sampler(self, *args, **kwargs):
+        if self._lengths is not None:
+            epoch = int(getattr(self.state, "epoch", 0) or 0)
+            return LengthGroupedSampler(
+                self._lengths, self.args.per_device_train_batch_size,
+                self.args.seed + epoch,
+            )
+        return super()._get_train_sampler(*args, **kwargs)
 
 
 def encode(tok, row):
@@ -151,14 +196,19 @@ def train(nf4=False):
     parser.add_argument("--lr", type=float, default=5e-5)
     # CPU 训练精度：auto 在检测到 AVX512-BF16/AMX 时使用 bf16，否则 fp32。
     parser.add_argument("--cpu-dtype", choices=["auto", "fp32", "bf16"], default="auto")
-    # 梯度检查点：auto 时 GPU 开启（省显存），CPU 关闭（32GB 内存足够，换速度）。
+    # 梯度检查点：auto 时仅在显存不足 16GB 的 GPU 上开启；CPU 关闭（32GB 内存足够）。
     parser.add_argument("--grad-checkpointing", choices=["auto", "on", "off"], default="auto")
-    # 可选：用 torch.compile 加速 CPU（Inductor 需要 gcc，首次编译有额外耗时）。
+    # torch.compile 加速：GPU 上自动尝试开启（需要 torch>=2.1、triton 和 gcc），
+    # CPU 需手动加 --compile；--no-compile 可关闭。
     parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--no-compile", action="store_true")
     # 从 output_dir 下最新的 checkpoint 继续训练。
     parser.add_argument("--resume", action="store_true")
     # 可选：每 N 个优化步保存一次 checkpoint；默认按 epoch 保存。
     parser.add_argument("--save-steps", type=int, default=None)
+    # 每步批大小和梯度累积步数；默认保持有效批次 8（GPU 4×2，CPU 2×4）。
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--grad-accum", type=int, default=None)
     args = parser.parse_args()
     data, valid = DATA, VALID
     # 判断是否要使用 NF4 量化模型 （Qlora 微调）
@@ -200,6 +250,8 @@ def train(nf4=False):
               f"精度 {'bfloat16' if use_cpu_bf16 else 'float32'}")
     else:
         use_cpu_bf16 = False
+        vram = torch.cuda.get_device_properties(0).total_memory / 1024 ** 3
+        print(f"使用 GPU：{torch.cuda.get_device_name(0)}，显存 {vram:.1f}GB")
 
     # 检查当前 GPU 是否支持 BF16 精度。
     # 支持 BF16 时优先使用 BF16，否则使用 FP16。
@@ -215,19 +267,42 @@ def train(nf4=False):
         device_args["use_cpu"] = not cuda
     elif "no_cuda" in params:
         device_args["no_cuda"] = not cuda
-    # 梯度检查点：GPU 默认开启省显存，CPU 默认关闭省时间。
+    # GPU 显存充足（>=16GB）时关闭梯度检查点，约省 30% 时间；显存小则开启省显存。
+    vram = torch.cuda.get_device_properties(0).total_memory / 1024 ** 3 if cuda else 0
     checkpointing = (
         args.grad_checkpointing == "on"
-        or (args.grad_checkpointing == "auto" and cuda)
+        or (args.grad_checkpointing == "auto" and cuda and vram < 16)
     )
+    # GPU 增大单步 batch 提高利用率，CPU 保持小 batch；有效批次仍为 8。
+    batch_size = args.batch_size or (4 if cuda else 2)
+    grad_accum = args.grad_accum or (2 if cuda else 4)
+    print(f"训练配置：batch_size={batch_size}，grad_accum={grad_accum}，"
+          f"梯度检查点={'开' if checkpointing else '关'}")
+    # torch.compile：GPU 默认尝试开启，条件不满足时自动跳过。
+    def can_compile():
+        try:
+            major, minor = (int(x) for x in torch.__version__.split(".")[:2])
+        except ValueError:
+            return False
+        if (major, minor) < (2, 1):
+            return False
+        if cuda and importlib.util.find_spec("triton") is None:
+            return False
+        return shutil.which("gcc") is not None
+    want_compile = args.compile or (cuda and not args.no_compile)
+    compile_on = want_compile and can_compile() and "torch_compile" in params
+    if want_compile and not compile_on:
+        print("torch.compile 条件不满足（需 torch>=2.1、triton、gcc），已跳过")
+    elif compile_on:
+        print("已开启 torch.compile（首次训练会先编译，需要几分钟）")
 
     # 配置 Hugging Face Trainer 的训练参数。
     settings = TrainingArguments(
         # 每完成一个 Epoch，就执行一次验证。
         **{strategy: "epoch"},
         **device_args,
-        # 验证阶段每次处理一条样本。
-        per_device_eval_batch_size=1,
+        # 验证阶段每批处理多条样本（collator 会自动补齐）。
+        per_device_eval_batch_size=8 if cuda else 1,
         # 验证时只计算 Loss，不缓存完整预测结果。
         # 对于语言模型训练，可以减少不必要的显存占用。
         prediction_loss_only=True,
@@ -237,11 +312,11 @@ def train(nf4=False):
         learning_rate=args.lr,
         # 设置训练轮数。
         num_train_epochs=args.epochs,
-        # 每张 GPU（或 CPU）每次处理 2 条训练样本。
-        per_device_train_batch_size=2,
-        # 累积 4 次梯度后再执行一次参数更新。
-        # 相当于有效批次大小为 8。
-        gradient_accumulation_steps=4,
+        # 每张 GPU（或 CPU）每次处理的训练样本数。
+        per_device_train_batch_size=batch_size,
+        # 累积 grad_accum 次梯度后再执行一次参数更新。
+        # 有效批次大小为 8。
+        gradient_accumulation_steps=grad_accum,
         # GPU 上根据能力选择 BF16 或 FP16；CPU 原生支持时可开启 BF16。
         bf16=bf16,
         fp16=cuda and not bf16,
@@ -263,8 +338,8 @@ def train(nf4=False):
         dataloader_pin_memory=cuda,
         # CPU 上 DataLoader 多进程会复制内存且收益有限，保持单进程。
         dataloader_num_workers=0,
-        # 可选 torch.compile 加速。
-        **({"torch_compile": True} if args.compile and "torch_compile" in params else {}),
+        # torch.compile 加速。
+        **({"torch_compile": True} if compile_on else {}),
         # 不启用 WandB 等外部实验跟踪平台。
         report_to="none",
         # 设置训练随机种子。
@@ -276,6 +351,7 @@ def train(nf4=False):
     trainer = Trainer(
         model=model, args=settings, train_dataset=rows, eval_dataset=validation,
         data_collator=collate(pad_id),
+        lengths=[len(r["input_ids"]) for r in rows],
     )
     # 从最近的 checkpoint 恢复训练。
     resume = bool(args.resume and list(Path(destination).glob("checkpoint-*")))
