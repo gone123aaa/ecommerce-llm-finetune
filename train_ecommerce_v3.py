@@ -66,6 +66,23 @@ def encode(tok, row):
     return dict(input_ids=ids, attention_mask=[1] * len(ids), labels=labels)
 
 
+def collate(pad_id):
+    """
+    按批内最长序列动态补齐。样本长度不一，默认 collator 无法堆叠成张量。
+    input_ids 用 pad_id 补齐，attention_mask 补 0，labels 补 -100（不参与损失）。
+    """
+    def fn(features):
+        longest = max(len(f["input_ids"]) for f in features)
+        batch = {"input_ids": [], "attention_mask": [], "labels": []}
+        for f in features:
+            pad = longest - len(f["input_ids"])
+            batch["input_ids"].append(f["input_ids"] + [pad_id] * pad)
+            batch["attention_mask"].append(f["attention_mask"] + [0] * pad)
+            batch["labels"].append(f["labels"] + [-100] * pad)
+        return {k: torch.tensor(v) for k, v in batch.items()}
+    return fn
+
+
 def configure(model, nf4):
     """
     配置模型的 LoRA 微调参数。
@@ -249,8 +266,10 @@ def train(nf4=False):
     )
 
     # 创建 Trainer，将模型、训练参数、训练集和验证集关联起来。
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     trainer = Trainer(
-        model=model, args=settings, train_dataset=rows, eval_dataset=validation
+        model=model, args=settings, train_dataset=rows, eval_dataset=validation,
+        data_collator=collate(pad_id),
     )
     # 启动模型微调训练。
     # Trainer 会按照配置自动执行训练、验证、日志记录和检查点保存。
