@@ -1,0 +1,38 @@
+# Downloaded models and fine-tuning outputs
+/model/
+/output/
+/output_*/
+checkpoint-*/
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.gguf
+pytorch_model*.bin
+adapter_model.bin
+
+# Training logs and caches
+runs/
+wandb/
+*.log
+events.out.tfevents.*
+.cache/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Local settings and backups
+/.archive_previous/
+/.claude/settings.local.json
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
