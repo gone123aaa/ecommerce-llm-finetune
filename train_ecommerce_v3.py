@@ -11,7 +11,7 @@ import torch
 from torch.utils.data import Sampler
 from transformers import Trainer as HfTrainer, TrainingArguments, set_seed
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-from ecommerce_v3 import adapter, base, cpu_bf16_supported, tokenizer
+from ecommerce_v3 import adapter, base, chat_ids, cpu_bf16_supported, tokenizer
 from prepare_ecommerce_v3 import DATA, VALID, read
 from inspect import signature
 
@@ -73,7 +73,7 @@ def encode(tok, row):
     messages = row["messages"]
     # 使用模型自身的 Chat Template 将多轮对话转换为 Token ID。
     # tokenize=True 表示直接返回 Token ID 列表。
-    ids = tok.apply_chat_template(messages, tokenize=True)
+    ids = chat_ids(tok, messages)
     # 限制训练序列长度，避免超出模型上下文窗口。
     # 同时确保最后一条消息来自 assistant，保证存在训练目标。
     if len(ids) > 1024 or messages[-1]["role"] != "assistant":
@@ -90,7 +90,7 @@ def encode(tok, row):
         # 获取当前 assistant 回复之前的完整对话前缀。
         # add_generation_prompt=True 会在末尾添加 assistant 的角色标记，
         # 因此 prefix 的长度就是当前回复正文开始的位置。
-        prefix = tok.apply_chat_template(messages[:i], add_generation_prompt=True)
+        prefix = chat_ids(tok, messages[:i], add_generation_prompt=True)
         # 单独对当前 assistant 回复进行编码。
         # 不添加额外特殊 Token，避免与完整对话模板产生重复标记。
         # 最后追加 EOS Token，明确告诉模型当前回复已经结束。

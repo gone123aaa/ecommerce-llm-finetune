@@ -45,6 +45,19 @@ def tokenizer():
     return AutoTokenizer.from_pretrained(model_dir(), local_files_only=True)
 
 
+def chat_ids(tok, messages, add_generation_prompt=False):
+    """
+    将对话编码为 token id 列表。
+    兼容新旧版 transformers：apply_chat_template(tokenize=True) 可能返回 list，
+    也可能返回 BatchEncoding（新版默认行为）。
+    """
+    out = tok.apply_chat_template(messages, tokenize=True,
+                                  add_generation_prompt=add_generation_prompt)
+    if not isinstance(out, list):
+        out = out["input_ids"]
+    return list(out)
+
+
 def cpu_bf16_supported():
     """
     检测 CPU 是否原生支持 bfloat16 计算（Intel AVX512-BF16 或 AMX）。
@@ -101,10 +114,17 @@ def history():
 def reply(model, tok, messages, question, limit=256):
     messages.append({"role": "user", "content": question})
     # 在最后一条用户消息后补上客服角色标记，让模型从回复正文开始生成。
-    ids = tok.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
-                                  return_tensors="pt").to(model.device)
+    # 兼容新旧版 transformers：旧版返回张量，新版 return_tensors 返回 BatchEncoding。
+    enc = tok.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                  return_tensors="pt")
+    if torch.is_tensor(enc):
+        ids, attention = enc, torch.ones_like(enc)
+    else:
+        ids = enc["input_ids"]
+        attention = enc["attention_mask"] if "attention_mask" in enc else torch.ones_like(ids)
+    ids, attention = ids.to(model.device), attention.to(model.device)
     # 交互和评测共用贪心解码，减少随机采样对对照实验的干扰。
-    result = model.generate(ids, attention_mask=torch.ones_like(ids),
+    result = model.generate(ids, attention_mask=attention,
                             max_new_tokens=limit, do_sample=False, num_beams=1,
                             # 覆盖基座自带的采样参数，避免贪心解码时触发配置警告。
                             temperature=None, top_p=None, top_k=None,
