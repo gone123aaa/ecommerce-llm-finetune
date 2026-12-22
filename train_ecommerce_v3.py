@@ -1,8 +1,13 @@
 import argparse
+import os
+# 在导入 torch 之前设置线程数，确保 MKL/OpenMP 按全部 CPU 核心初始化。
+_cpu = os.cpu_count() or 8
+os.environ.setdefault("OMP_NUM_THREADS", str(_cpu))
+os.environ.setdefault("MKL_NUM_THREADS", str(_cpu))
 import torch
 from transformers import Trainer, TrainingArguments, set_seed
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-from ecommerce_v3 import adapter, base, tokenizer
+from ecommerce_v3 import adapter, base, cpu_bf16_supported, tokenizer
 from prepare_ecommerce_v3 import DATA, VALID, read
 from inspect import signature
 
@@ -126,6 +131,12 @@ def train(nf4=False):
     parser.add_argument("--epochs", type=int, default=3)
     # 学习率，默认设置为 5e-5。
     parser.add_argument("--lr", type=float, default=5e-5)
+    # CPU 训练精度：auto 在检测到 AVX512-BF16/AMX 时使用 bf16，否则 fp32。
+    parser.add_argument("--cpu-dtype", choices=["auto", "fp32", "bf16"], default="auto")
+    # 梯度检查点：auto 时 GPU 开启（省显存），CPU 关闭（32GB 内存足够，换速度）。
+    parser.add_argument("--grad-checkpointing", choices=["auto", "on", "off"], default="auto")
+    # 可选：用 torch.compile 加速 CPU（Inductor 需要 gcc，首次编译有额外耗时）。
+    parser.add_argument("--compile", action="store_true")
     args = parser.parse_args()
     data, valid = DATA, VALID
     # 判断是否要使用 NF4 量化模型 （Qlora 微调）
@@ -148,29 +159,51 @@ def train(nf4=False):
     if args.check:
         return
 
-    # 检查当前环境是否存在可用的 CUDA GPU。
-    # 本训练脚本不支持在 CPU 上执行正式训练。
-    if not torch.cuda.is_available():
-        raise RuntimeError("训练需要 CUDA 版 PyTorch 和可用 GPU")
+    # 检测是否可用 CUDA GPU，否则回退到 CPU 训练（如魔搭 8 核 CPU 工作区）。
+    cuda = torch.cuda.is_available()
+    # CPU 精度与 dtype 选择。
+    if not cuda:
+        if nf4:
+            # NF4 依赖 bitsandbytes 的 CUDA 内核，CPU 无法使用。
+            raise RuntimeError("NF4 量化训练需要 CUDA GPU，CPU 环境请使用普通 LoRA 脚本")
+        from ecommerce_v3 import model_dir
+        model_dir()  # 本地无基座时先从魔搭下载，避免训练开始后才下载
+        # 8 核 CPU 下使用全部线程；训练框环境里通常已经是 CPU 版本的 PyTorch。
+        threads = os.cpu_count() or 8
+        torch.set_num_threads(threads)
+        use_cpu_bf16 = args.cpu_dtype == "bf16" or (
+            args.cpu_dtype == "auto" and cpu_bf16_supported()
+        )
+        print(f"未检测到 CUDA GPU，使用 CPU 训练，线程数 {threads}，"
+              f"精度 {'bfloat16' if use_cpu_bf16 else 'float32'}")
+    else:
+        use_cpu_bf16 = False
 
     # 检查当前 GPU 是否支持 BF16 精度。
     # 支持 BF16 时优先使用 BF16，否则使用 FP16。
-    # 混合精度训练可以降低显存占用并提高训练效率。
-    bf16 = torch.cuda.is_bf16_supported()
-    # 加载基座模型，并根据 nf4 参数配置对应的 LoRA 适配器。
-    model = configure(base(nf4), nf4)
+    bf16 = use_cpu_bf16 or (cuda and torch.cuda.is_bf16_supported())
+    # CPU bf16 时权重直接以 bfloat16 加载（约 6GB），否则保持默认精度。
+    model = configure(base(nf4, dtype=torch.bfloat16 if use_cpu_bf16 else None), nf4)
     # 兼容不同版本 Transformers 的参数命名差异。
-    # 新版本使用 eval_strategy，部分旧版本使用 evaluation_strategy。
-    strategy = (
-        "eval_strategy"
-        if "eval_strategy" in signature(TrainingArguments).parameters
-        else "evaluation_strategy"
+    params = signature(TrainingArguments).parameters
+    strategy = "eval_strategy" if "eval_strategy" in params else "evaluation_strategy"
+    # 旧版本使用 no_cuda，新版本使用 use_cpu 指定 CPU 训练。
+    device_args = {}
+    if "use_cpu" in params:
+        device_args["use_cpu"] = not cuda
+    elif "no_cuda" in params:
+        device_args["no_cuda"] = not cuda
+    # 梯度检查点：GPU 默认开启省显存，CPU 默认关闭省时间。
+    checkpointing = (
+        args.grad_checkpointing == "on"
+        or (args.grad_checkpointing == "auto" and cuda)
     )
 
     # 配置 Hugging Face Trainer 的训练参数。
     settings = TrainingArguments(
         # 每完成一个 Epoch，就执行一次验证。
         **{strategy: "epoch"},
+        **device_args,
         # 验证阶段每次处理一条样本。
         per_device_eval_batch_size=1,
         # 验证时只计算 Loss，不缓存完整预测结果。
@@ -182,27 +215,33 @@ def train(nf4=False):
         learning_rate=args.lr,
         # 设置训练轮数。
         num_train_epochs=args.epochs,
-        # 每张 GPU 每次只处理一条训练样本。
+        # 每张 GPU（或 CPU）每次处理 2 条训练样本。
         per_device_train_batch_size=2,
-        # 累积 8 次梯度后再执行一次参数更新。
-        # 相当于单卡有效批次大小为 8。
+        # 累积 4 次梯度后再执行一次参数更新。
+        # 相当于有效批次大小为 8。
         gradient_accumulation_steps=4,
-        # 根据 GPU 能力选择 BF16 或 FP16 混合精度。
+        # GPU 上根据能力选择 BF16 或 FP16；CPU 原生支持时可开启 BF16。
         bf16=bf16,
-        fp16=not bf16,
-        # 开启梯度检查点，通过反向传播时重新计算部分中间结果，
-        # 以计算时间换取更低的显存占用。
-        gradient_checkpointing=True,
+        fp16=cuda and not bf16,
+        # 梯度检查点用计算时间换内存。
+        gradient_checkpointing=checkpointing,
         # 使用非重入式梯度检查点实现，兼容 PEFT 的训练场景。
         # https://chatgpt.com/share/6b2a1dff-ca78-83ec-9271-990ec3cb5a7b
-        gradient_checkpointing_kwargs={"use_reentrant": False},
+        gradient_checkpointing_kwargs={"use_reentrant": False} if checkpointing else None,
         # NF4 量化训练使用 8-bit 分页 AdamW 优化器，
         # 非量化训练使用 PyTorch 原生 AdamW 优化器。
         optim="paged_adamw_8bit" if nf4 else "adamw_torch",
-        # 每个 Epoch 保存一次模型检查点。
+        # 每个 Epoch 保存一次模型检查点，最多保留最近 2 个以节省磁盘。
         save_strategy="epoch",
+        save_total_limit=2,
         # 每训练 5 个优化步骤记录一次训练日志。
         logging_steps=5,
+        # CPU 上关闭 DataLoader 锁页内存，避免无意义开销和警告。
+        dataloader_pin_memory=cuda,
+        # CPU 上 DataLoader 多进程会复制内存且收益有限，保持单进程。
+        dataloader_num_workers=0,
+        # 可选 torch.compile 加速。
+        **({"torch_compile": True} if args.compile and "torch_compile" in params else {}),
         # 不启用 WandB 等外部实验跟踪平台。
         report_to="none",
         # 设置训练随机种子。

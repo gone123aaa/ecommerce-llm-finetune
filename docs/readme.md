@@ -62,5 +62,32 @@ python test_ecommerce_model_v3.py --model lora
 
 使用 NF4 时需安装 bitsandbytes，将训练和推理脚本中的 lora_v3 换为 lora_nf4_v3，测试追加 --nf4。输出目录为 output_qlora_v3。
 
+### 魔搭 CPU 工作区（32GB 内存 / 8 核 CPU）
+
+没有 GPU 时脚本会自动回退到 CPU 训练：基座以 float32 加载（约 12GB 内存），关闭混合精度和 DataLoader 锁页内存，并使用全部 CPU 线程。首次运行且本地缺少基座时，会通过 `modelscope` 自动下载 `Qwen/Qwen2.5-3B-Instruct` 到 `./model/Qwen/Qwen2.5-3B-Instruct`。CPU 环境只能使用普通 LoRA（`lora_v3`），NF4 需要 CUDA GPU。
+
+```bash
+pip install torch transformers peft accelerate modelscope
+python train_qwen2.5_ecommerce_lora_v3.py --check
+python train_qwen2.5_ecommerce_lora_v3.py --epochs 3 --lr 5e-5
+python test_ecommerce_model_v3.py --model lora --max_new_tokens 256
+```
+
+CPU 训练默认会自动选择最优配置，也可手动控制：
+
+| 参数 | 默认行为 | 说明 |
+| --- | --- | --- |
+| `--cpu-dtype auto\|fp32\|bf16` | auto | 检测到 AVX512-BF16/AMX 时用 bf16（约 6GB 内存、提速约 1.5–4 倍），否则 fp32 |
+| `--grad-checkpointing auto\|on\|off` | CPU 关闭 | CPU 32GB 内存足够，关闭省下约 30% 时间；GPU 仍默认开启 |
+| `--compile` | 关闭 | 启用 torch.compile 进一步加速，需 gcc 首次编译 |
+
+如果启用 bf16 后出现算子或精度报错（例如旧版 transformers 在 CPU 上不支持 BF16 混合精度），追加 `--cpu-dtype fp32` 即可回退。
+
+```bash
+python train_qwen2.5_ecommerce_lora_v3.py --epochs 3 --lr 5e-5 --cpu-dtype bf16
+```
+
+注意：3B 模型在 8 核 CPU 上训练很慢，建议先用 `--epochs 1` 或少量样本确认流程和耗时，再决定训练轮数。
+
 单轮和多轮测试用例、逐轮判定标准及评分表见 [V3 手工测试文档](v3_manual_tests.md)。
 

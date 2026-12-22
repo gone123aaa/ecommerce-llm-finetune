@@ -1,10 +1,36 @@
 import argparse
+import os
+from pathlib import Path
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
 from peft import PeftModel
 from prepare_ecommerce_v3 import SYSTEM
 
-MODEL = "./model/Qwen/Qwen2___5-3B-Instruct"
+# 兼容本地 Hugging Face 缓存路径和魔搭下载路径；也可用环境变量 ECOMMERCE_MODEL 覆盖。
+MODEL_CANDIDATES = [
+    "./model/Qwen/Qwen2___5-3B-Instruct",
+    "./model/Qwen/Qwen2.5-3B-Instruct",
+]
+MODEL = os.environ.get("ECOMMERCE_MODEL") or next(
+    (p for p in MODEL_CANDIDATES if Path(p).exists()), MODEL_CANDIDATES[1]
+)
+_resolved = None
+
+
+def model_dir():
+    """
+    返回基座模型目录。目录不存在时从魔搭下载（CPU 工作区没有本地模型缓存）。
+    下载路径与 demo_02_download_qwen_model.py 一致，均为 ./model/Qwen/Qwen2.5-3B-Instruct。
+    """
+    global _resolved
+    if _resolved:
+        return _resolved
+    if Path(MODEL).exists():
+        _resolved = MODEL
+    else:
+        from modelscope.hub.snapshot_download import snapshot_download
+        _resolved = snapshot_download("Qwen/Qwen2.5-3B-Instruct", cache_dir="./model")
+    return _resolved
 
 
 def output(nf4):
@@ -16,14 +42,28 @@ def adapter(nf4):
 
 
 def tokenizer():
-    return AutoTokenizer.from_pretrained(MODEL, local_files_only=True)
+    return AutoTokenizer.from_pretrained(model_dir(), local_files_only=True)
 
 
-def base(nf4=False):
+def cpu_bf16_supported():
+    """
+    检测 CPU 是否原生支持 bfloat16 计算（Intel AVX512-BF16 或 AMX）。
+    原生支持时 bf16 比 fp32 更快且权重只占一半内存，否则不启用。
+    仅 Linux 下可通过 /proc/cpuinfo 判断，Windows/未知环境返回 False。
+    """
+    try:
+        info = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "avx512_bf16" in info or "amx_bf16" in info
+
+
+def base(nf4=False, dtype=None):
     cuda = torch.cuda.is_available()
-    dtype = torch.float32
-    if cuda:
-        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    if dtype is None:
+        dtype = torch.float32
+        if cuda:
+            dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     options = {}
     if nf4:
         if not cuda:
@@ -33,7 +73,7 @@ def base(nf4=False):
             load_in_4bit=True, bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=dtype)
     return AutoModelForCausalLM.from_pretrained(
-        MODEL, torch_dtype=dtype, device_map={"": 0 if cuda else "cpu"},
+        model_dir(), torch_dtype=dtype, device_map={"": 0 if cuda else "cpu"},
         local_files_only=True, **options)
 
 
