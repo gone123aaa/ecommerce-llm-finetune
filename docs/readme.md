@@ -83,6 +83,8 @@ CPU 训练默认会自动选择最优配置，也可手动控制：
 
 如果启用 bf16 后出现算子或精度报错（例如旧版 transformers 在 CPU 上不支持 BF16 混合精度），追加 `--cpu-dtype fp32` 即可回退。
 
+训练中断后用 `--resume` 从 `output_v3/ecommerce_customer_service_lora` 下最新的 checkpoint 继续；想减少中断损失可加 `--save-steps 50` 每 50 步保存一次。
+
 ```bash
 python train_qwen2.5_ecommerce_lora_v3.py --epochs 3 --lr 5e-5 --cpu-dtype bf16
 ```

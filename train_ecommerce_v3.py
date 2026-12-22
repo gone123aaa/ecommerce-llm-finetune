@@ -1,5 +1,6 @@
 import argparse
 import os
+from pathlib import Path
 # 在导入 torch 之前设置线程数，确保 MKL/OpenMP 按全部 CPU 核心初始化。
 _cpu = os.cpu_count() or 8
 os.environ.setdefault("OMP_NUM_THREADS", str(_cpu))
@@ -154,6 +155,10 @@ def train(nf4=False):
     parser.add_argument("--grad-checkpointing", choices=["auto", "on", "off"], default="auto")
     # 可选：用 torch.compile 加速 CPU（Inductor 需要 gcc，首次编译有额外耗时）。
     parser.add_argument("--compile", action="store_true")
+    # 从 output_dir 下最新的 checkpoint 继续训练。
+    parser.add_argument("--resume", action="store_true")
+    # 可选：每 N 个优化步保存一次 checkpoint；默认按 epoch 保存。
+    parser.add_argument("--save-steps", type=int, default=None)
     args = parser.parse_args()
     data, valid = DATA, VALID
     # 判断是否要使用 NF4 量化模型 （Qlora 微调）
@@ -248,8 +253,9 @@ def train(nf4=False):
         # NF4 量化训练使用 8-bit 分页 AdamW 优化器，
         # 非量化训练使用 PyTorch 原生 AdamW 优化器。
         optim="paged_adamw_8bit" if nf4 else "adamw_torch",
-        # 每个 Epoch 保存一次模型检查点，最多保留最近 2 个以节省磁盘。
-        save_strategy="epoch",
+        # 每个 Epoch（或每 N 步）保存一次模型检查点，最多保留最近 2 个以节省磁盘。
+        save_strategy="steps" if args.save_steps else "epoch",
+        save_steps=args.save_steps or 500,
         save_total_limit=2,
         # 每训练 5 个优化步骤记录一次训练日志。
         logging_steps=5,
@@ -271,9 +277,13 @@ def train(nf4=False):
         model=model, args=settings, train_dataset=rows, eval_dataset=validation,
         data_collator=collate(pad_id),
     )
+    # 从最近的 checkpoint 恢复训练。
+    resume = bool(args.resume and list(Path(destination).glob("checkpoint-*")))
+    if args.resume and not resume:
+        print("未找到 checkpoint，从头开始训练")
     # 启动模型微调训练。
     # Trainer 会按照配置自动执行训练、验证、日志记录和检查点保存。
-    trainer.train()
+    trainer.train(resume_from_checkpoint=resume)
     # 保存最终训练完成的 LoRA 适配器。
     # 这里保存的是适配器权重，而不是完整基座模型。
     # 后续推理时需要重新加载原始基座模型，再挂载该适配器。
